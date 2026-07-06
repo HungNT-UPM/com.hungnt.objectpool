@@ -1,0 +1,15 @@
+{
+  "name": "com.hungnt.objectpool",
+  "version": "1.0.0",
+  "displayName": "HungNT Object Pool",
+  "description": "Lightweight GameObject pooling service (HungNT.ObjectPool, IService): Spawn/Despawn with delay, prewarm, capacity limit, IPoolable callbacks, auto-pool per prefab, scene-scoped or persistent pools.",
+  "unity": "2022.3",
+  "dependencies": {
+    "com.hungnt.core": "1.0.0"
+  },
+  "author": {
+    "name": "HungNT",
+    "url": "https://github.com/HungNT-UPM"
+  },
+  "license": "MIT"
+}

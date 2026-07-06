@@ -1,0 +1,17 @@
+{
+    "name": "HungNT.ObjectPool.Demo",
+    "rootNamespace": "HungNT.ObjectPool.Demo",
+    "references": [
+        "HungNT.ObjectPool",
+        "HungNT.Core"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}
