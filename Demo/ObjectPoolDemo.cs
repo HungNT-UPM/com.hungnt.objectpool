@@ -1,10 +1,12 @@
 using UnityEngine;
+using VContainer;
 
 namespace HungNT.ObjectPool.Demo
 {
     /// <summary>
     /// Demo: prewarm một prefab rồi spawn liên tục theo interval, mỗi clone tự despawn sau <see cref="_despawnDelay"/> giây.
-    /// Đặt cùng scene với một <c>ServiceRegister</c> có <see cref="ObjectPoolService"/>.
+    /// Cần scope gốc gọi <c>builder.InstallObjectPool()</c> và
+    /// <c>builder.RegisterComponentInHierarchy&lt;ObjectPoolDemo&gt;()</c>.
     /// </summary>
     public class ObjectPoolDemo : MonoBehaviour
     {
@@ -17,17 +19,21 @@ namespace HungNT.ObjectPool.Demo
         private IObjectPoolService _pool;
         private float _timer;
 
+        [Inject]
+        public void Construct(IObjectPoolService pool)
+        {
+            _pool = pool;
+        }
+
         private void Start()
         {
-            _pool = ServiceLocator.Instance.Get<IObjectPoolService>();
-
             if (_prefab != null)
                 _pool.Prewarm(_prefab, _prewarm);
         }
 
         private void Update()
         {
-            if (_pool == null || _prefab == null)
+            if (_prefab == null)
                 return;
 
             _timer -= Time.deltaTime;

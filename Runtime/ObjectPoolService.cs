@@ -1,22 +1,21 @@
+using System;
 using System.Collections.Generic;
-#if ODIN_INSPECTOR
-using Sirenix.OdinInspector;
-#endif
 using UnityEngine;
 using UnityEngine.SceneManagement;
+using VContainer.Unity;
 
 namespace HungNT.ObjectPool
 {
     /// <summary>
-    /// Service pool GameObject (đăng ký qua <c>ServiceRegister</c>, resolve bằng
-    /// <c>ServiceLocator.Instance.Get&lt;IObjectPoolService&gt;()</c>).
+    /// Service pool GameObject (đăng ký qua <c>builder.InstallObjectPool()</c>, nhận qua
+    /// constructor injection <c>IObjectPoolService</c>).
     /// Một list <see cref="GameObjectPool"/> duy nhất: khai báo sẵn trong Inspector + pool tạo runtime tự thêm vào.
     /// <para>Pool mặc định scene-scoped: container thuộc scene active lúc pool được tạo; scene đó unload →
     /// Unity destroy clone/container, service dọn tracking qua <c>sceneUnloaded</c> (không đụng scene còn sống
     /// trong additive workflow). Chuyển persistent (xuyên scene) lúc nào cũng được.</para>
-    /// Yêu cầu: đặt service trên GameObject tồn tại xuyên scene (ServiceRegister bật DontDestroyOnLoad).
+    /// Đăng ký ở scope gốc để pool persistent sống xuyên scene.
     /// </summary>
-    public class ObjectPoolService : MonoBehaviour, IObjectPoolService
+    public class ObjectPoolService : IObjectPoolService, ITickable, IDisposable
     {
         private struct PendingDespawn
         {
@@ -24,9 +23,8 @@ namespace HungNT.ObjectPool
             public float Remaining;
         }
 
-        [SerializeField]
-        [Tooltip("Danh sách pool. Khai báo sẵn trong editor; pool tạo runtime tự thêm vào cuối list.")]
-        private List<GameObjectPool> _pools = new List<GameObjectPool>();
+        // Pool khai báo sẵn lúc khởi tạo + pool tạo runtime, gộp chung một list.
+        private readonly List<GameObjectPool> _pools = new List<GameObjectPool>();
 
         private readonly Dictionary<GameObject, GameObjectPool> _poolByPrefab = new Dictionary<GameObject, GameObjectPool>();
 
@@ -39,53 +37,52 @@ namespace HungNT.ObjectPool
 
         private Transform _persistentRoot;
 
-#if ODIN_INSPECTOR
-        [ShowInInspector, ReadOnly, LabelText("Pending Despawns")]
-        private int PendingCount => _pending.Count;
-#endif
-
-        public void Initialize()
+        /// <param name="initialPools">
+        /// Pool khai báo sẵn (tuỳ chọn). Bỏ trống thì pool được tạo lazy ở lần <c>Spawn</c> đầu tiên.
+        /// Trước đây danh sách này là <c>[SerializeField]</c> trên component; giờ truyền qua installer.
+        /// </param>
+        public ObjectPoolService(IEnumerable<GameObjectPool> initialPools = null)
         {
             var root = new GameObject("[ObjectPool] Persistent");
             if (Application.isPlaying)
-                DontDestroyOnLoad(root);
+                UnityEngine.Object.DontDestroyOnLoad(root);
             _persistentRoot = root.transform;
 
             var activeScene = SceneManager.GetActiveScene();
-            _poolByPrefab.Clear();
 
-            foreach (var pool in _pools)
+            if (initialPools != null)
             {
-                if (pool == null || pool.Prefab == null)
-                    continue;
-
-                if (_poolByPrefab.ContainsKey(pool.Prefab))
+                foreach (var pool in initialPools)
                 {
-                    this.LogWarning($"Trùng prefab {pool.Prefab.name.Color("red")} trong list — bỏ qua entry sau.");
-                    continue;
-                }
+                    if (pool == null || pool.Prefab == null)
+                        continue;
 
-                _poolByPrefab.Add(pool.Prefab, pool);
-                pool.Init(_persistentRoot, activeScene);
+                    if (_poolByPrefab.ContainsKey(pool.Prefab))
+                    {
+                        this.LogWarning($"Trùng prefab {pool.Prefab.name.Color("red")} trong list — bỏ qua entry sau.");
+                        continue;
+                    }
+
+                    _pools.Add(pool);
+                    _poolByPrefab.Add(pool.Prefab, pool);
+                    pool.Init(_persistentRoot, activeScene);
+                }
             }
 
+            SceneManager.sceneUnloaded += OnSceneUnloaded;
             this.Log($"Ready — {_poolByPrefab.Count.ToString().Color("cyan")} pool(s).");
         }
 
-        public void LateInitialize()
-        {
-            SceneManager.sceneUnloaded += OnSceneUnloaded;
-        }
-
-        private void OnDestroy()
+        public void Dispose()
         {
             SceneManager.sceneUnloaded -= OnSceneUnloaded;
 
             if (_persistentRoot != null)
-                Destroy(_persistentRoot.gameObject);
+                UnityEngine.Object.Destroy(_persistentRoot.gameObject);
         }
 
-        private void Update()
+        /// <summary>Container gọi mỗi frame (thay cho <c>Update</c>) — xử lý các despawn có delay.</summary>
+        public void Tick()
         {
             if (_pending.Count == 0)
                 return;
@@ -213,7 +210,7 @@ namespace HungNT.ObjectPool
             else
             {
                 this.LogWarning($"Despawn — {clone.name.Color("red")} không thuộc pool nào, fallback Destroy.");
-                Destroy(clone);
+                UnityEngine.Object.Destroy(clone);
             }
         }
 

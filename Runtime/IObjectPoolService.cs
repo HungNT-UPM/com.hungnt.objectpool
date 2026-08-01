@@ -8,7 +8,7 @@ namespace HungNT.ObjectPool
     /// tạo tự động ở lần spawn đầu tiên (mặc định scene-scoped). Pool có thể chuyển sang persistent (xuyên scene)
     /// bất cứ lúc nào qua <see cref="SetPersistent"/>.
     /// </summary>
-    public interface IObjectPoolService : IService
+    public interface IObjectPoolService
     {
         /// <summary>Lấy một clone của <paramref name="prefab"/> tại vị trí/hướng cho trước.</summary>
         GameObject Spawn(GameObject prefab, Vector3 position, Quaternion rotation, Transform parent = null);

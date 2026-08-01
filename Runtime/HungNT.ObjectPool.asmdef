@@ -2,7 +2,8 @@
     "name": "HungNT.ObjectPool",
     "rootNamespace": "HungNT.ObjectPool",
     "references": [
-        "HungNT.Core"
+        "HungNT.Core",
+        "VContainer"
     ],
     "includePlatforms": [],
     "excludePlatforms": [],
