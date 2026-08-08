@@ -1,4 +1,3 @@
-using System.Collections.Generic;
 using VContainer;
 using VContainer.Unity;
 
@@ -10,18 +9,12 @@ namespace HungNT.ObjectPool
         /// <summary>
         /// <c>RegisterEntryPoint</c> để container tự chạy <c>Tick</c> (despawn có delay) và <c>Dispose</c>.
         /// </summary>
-        /// <param name="initialPools">
-        /// Pool khai báo sẵn (tuỳ chọn) — thay cho danh sách <c>[SerializeField]</c> trên component cũ.
-        /// Bỏ trống thì pool được tạo lazy ở lần <c>Spawn</c> đầu tiên.
+        /// <param name="settings">
+        /// Danh sách pool dựng sẵn ngay khi vào game. Bỏ trống thì pool tự tạo ở lần spawn đầu tiên.
         /// </param>
-        public static IContainerBuilder InstallObjectPool(
-            this IContainerBuilder builder,
-            IEnumerable<GameObjectPool> initialPools = null)
+        public static void InstallObjectPool(this IContainerBuilder builder)
         {
-            builder.RegisterEntryPoint<ObjectPoolService>()
-                .WithParameter("initialPools", initialPools);
-
-            return builder;
+            builder.RegisterEntryPoint<ObjectPoolService>();
         }
     }
 }

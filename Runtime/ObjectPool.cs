@@ -1,8 +1,6 @@
 using System;
 using System.Collections.Generic;
-#if ODIN_INSPECTOR
 using Sirenix.OdinInspector;
-#endif
 using UnityEngine;
 using UnityEngine.SceneManagement;
 using Object = UnityEngine.Object;
@@ -16,43 +14,27 @@ namespace HungNT.ObjectPool
     /// service gọi <see cref="PruneDestroyed"/> để dọn tracking — container tự tạo lại ở lần dùng kế tiếp.</para>
     /// </summary>
     [Serializable]
-    public class GameObjectPool
+    public class ObjectPool
     {
-        [SerializeField, Tooltip("Prefab được pool.")]
-        private GameObject _prefab;
+        [SerializeField] private GameObject _prefab;
+        [SerializeField] private bool _persistent;
+        [SerializeField, Min(0)] private int _capacity = 100;
+        [SerializeField, Min(0)] private int _prewarm;
 
-        [SerializeField, Min(0), Tooltip("Số clone tạo sẵn lúc Init (0 = không prewarm).")]
-        private int _prewarm;
+        // Cha của clone đang chờ. Tạo lazy nên nó luôn thuộc scene active tại thời điểm cần tới.
+        [ShowInInspector, ReadOnly] private Transform _container;
 
-        [SerializeField, Tooltip("Sống xuyên scene (DontDestroyOnLoad). Bỏ chọn = clone/container chết theo scene chứa nó.")]
-        private bool _persistent;
+        // Đang được dùng — HashSet để Despawn kiểm tra "clone này có thật sự đang active" trong O(1).
+        [ShowInInspector, ReadOnly] private readonly HashSet<GameObject> _active = new();
 
-        [SerializeField, Min(0), Tooltip("Giới hạn tổng số clone (0 = không giới hạn). Đầy → Spawn trả null.")]
-        private int _capacity;
+        // Đang chờ tái sử dụng, lấy ra từ cuối list.
+        [ShowInInspector, ReadOnly] private readonly List<GameObject> _inactive = new();
 
-#if ODIN_INSPECTOR
-        [ShowInInspector, ReadOnly, Tooltip("Container chứa clone inactive (tạo lúc runtime).")]
-#endif
-        private Transform _container;
+        public ObjectPool()
+        {
+        }
 
-#if ODIN_INSPECTOR
-        [ShowInInspector, ReadOnly]
-#endif
-        private readonly HashSet<GameObject> _active = new HashSet<GameObject>();
-
-#if ODIN_INSPECTOR
-        [ShowInInspector, ReadOnly]
-#endif
-        private readonly List<GameObject> _inactive = new List<GameObject>();
-
-        // IPoolable của mỗi clone — cache một lần lúc Instantiate (hierarchy prefab không đổi).
-        // Tránh GetComponentsInChildren mỗi spawn/despawn, và tránh share buffer tĩnh
-        // (OnSpawn của clone này spawn tiếp clone khác sẽ không phá vòng lặp đang chạy).
-        private readonly Dictionary<GameObject, IPoolable[]> _poolablesByClone = new Dictionary<GameObject, IPoolable[]>();
-
-        public GameObjectPool() { }
-
-        public GameObjectPool(GameObject prefab, int prewarm = 0, bool persistent = false, int capacity = 0)
+        public ObjectPool(GameObject prefab, int prewarm = 0, bool persistent = false, int capacity = 100)
         {
             _prefab = prefab;
             _prewarm = prewarm;
@@ -101,47 +83,75 @@ namespace HungNT.ObjectPool
                 Prewarm(_prewarm);
         }
 
-        /// <summary>Lấy clone từ pool (hoặc Instantiate mới), đặt transform rồi active.</summary>
+        /// <summary>
+        /// Đặt clone dưới <paramref name="parent"/>. <paramref name="worldPositionStays"/> = false thì
+        /// transform local trả về đúng giá trị của prefab, clone tái sử dụng hành xử như clone mới.
+        /// </summary>
+        public GameObject Spawn(Transform parent, bool worldPositionStays)
+        {
+            var clone = TakeClone();
+            if (clone == null)
+                return null;
+
+            var cloneTransform = clone.transform;
+            cloneTransform.SetParent(parent, worldPositionStays);
+
+            if (!worldPositionStays)
+            {
+                var prefabTransform = _prefab.transform;
+                cloneTransform.SetLocalPositionAndRotation(prefabTransform.localPosition, prefabTransform.localRotation);
+            }
+
+            return Activate(clone, parent);
+        }
+
+        /// <summary>Đặt clone tại vị trí/hướng world cho trước.</summary>
         public GameObject Spawn(Vector3 position, Quaternion rotation, Transform parent)
         {
-            GameObject clone = null;
-
-            // Lấy từ cuối (LIFO), bỏ qua clone đã bị destroy ngoài ý muốn.
-            while (_inactive.Count > 0)
-            {
-                var last = _inactive.Count - 1;
-                clone = _inactive[last];
-                _inactive.RemoveAt(last);
-                if (clone != null)
-                    break;
-                clone = null;
-            }
-
+            var clone = TakeClone();
             if (clone == null)
-            {
-                if (_capacity > 0 && TotalCount >= _capacity)
-                {
-                    this.LogWarning($"'{_prefab.name}' đạt capacity {_capacity}, Spawn trả null.");
-                    return null;
-                }
-
-                clone = Object.Instantiate(_prefab);
-                clone.name = _prefab.name;
-                CachePoolables(clone);
-            }
+                return null;
 
             var cloneTransform = clone.transform;
             cloneTransform.SetParent(parent, false);
             cloneTransform.SetPositionAndRotation(position, rotation);
 
-            // Persistent + không có parent → giữ clone sống xuyên scene.
+            return Activate(clone, parent);
+        }
+
+        /// <summary>Rút một clone chưa dùng khỏi pool, hết thì Instantiate mới. Null nếu chạm trần capacity.</summary>
+        private GameObject TakeClone()
+        {
+            // Lấy từ cuối (LIFO) để không phải dịch phần tử. Clone bị destroy ngoài ý muốn thì bỏ qua.
+            while (_inactive.Count > 0)
+            {
+                var last = _inactive.Count - 1;
+                var candidate = _inactive[last];
+                _inactive.RemoveAt(last);
+                if (candidate != null)
+                    return candidate;
+            }
+
+            if (_capacity > 0 && TotalCount >= _capacity)
+            {
+                this.LogWarning($"'{_prefab.name}' đạt capacity {_capacity}, Spawn trả null.");
+                return null;
+            }
+
+            return CreateClone(null);
+        }
+
+        /// <summary>Bật clone, ghi vào danh sách active và bắn OnSpawn.</summary>
+        private GameObject Activate(GameObject clone, Transform parent)
+        {
+            // Clone không có parent thì thuộc scene active; pool persistent phải kéo nó theo DDOL.
             if (parent == null && _persistent && Application.isPlaying)
                 Object.DontDestroyOnLoad(clone);
 
             clone.SetActive(true);
             _active.Add(clone);
 
-            InvokeOnSpawn(clone);
+            clone.GetComponent<PooledObject>().InvokeOnSpawn();
             return clone;
         }
 
@@ -154,13 +164,14 @@ namespace HungNT.ObjectPool
             if (clone == null)
                 return;
 
+            // Không nằm trong _active nghĩa là đã despawn rồi — nhận lại lần nữa sẽ nhân đôi clone trong _inactive.
             if (!_active.Remove(clone))
             {
                 this.LogWarning($"Despawn — {clone.name.Color("red")} không ở trạng thái active (double despawn?) — bỏ qua.");
                 return;
             }
 
-            InvokeOnDespawn(clone);
+            clone.GetComponent<PooledObject>().InvokeOnDespawn();
 
             clone.SetActive(false);
             EnsureContainer();
@@ -178,10 +189,8 @@ namespace HungNT.ObjectPool
                 if (_capacity > 0 && TotalCount >= _capacity)
                     break;
 
-                var clone = Object.Instantiate(_prefab, _container);
-                clone.name = _prefab.name;
+                var clone = CreateClone(_container);
                 clone.SetActive(false);
-                CachePoolables(clone);
                 _inactive.Add(clone);
             }
         }
@@ -193,6 +202,7 @@ namespace HungNT.ObjectPool
 
             EnsureContainer();
 
+            // Container nằm dưới root DDOL thì sống xuyên scene; trả về scene active thì chết theo scene đó.
             if (persistent)
             {
                 _container.SetParent(persistentRoot, false);
@@ -203,7 +213,7 @@ namespace HungNT.ObjectPool
                 SceneManager.MoveGameObjectToScene(_container.gameObject, activeScene);
             }
 
-            // Đồng bộ các clone đang active ở root cho khớp loại pool.
+            // Clone đang active mà không có parent thì không nằm dưới container — phải chuyển scene riêng cho khớp.
             foreach (var clone in _active)
             {
                 if (clone == null || clone.transform.parent != null)
@@ -229,7 +239,6 @@ namespace HungNT.ObjectPool
         {
             _active.RemoveWhere(c => c == null);
             _inactive.RemoveAll(c => c == null);
-            PruneDeadPoolables();
         }
 
         /// <summary>Destroy toàn bộ clone + container (teardown).</summary>
@@ -250,13 +259,13 @@ namespace HungNT.ObjectPool
             }
 
             _inactive.Clear();
-            _poolablesByClone.Clear();
 
             if (_container != null)
                 Object.Destroy(_container.gameObject);
             _container = null;
         }
 
+        /// <summary>Container chết theo scene chứa nó, nên mọi đường dùng tới đều phải gọi hàm này trước.</summary>
         private void EnsureContainer()
         {
             if (_container == null)
@@ -267,53 +276,23 @@ namespace HungNT.ObjectPool
             }
         }
 
-        private void CachePoolables(GameObject clone)
+        /// <summary>
+        /// Instantiate và gắn <see cref="PooledObject"/> — quét IPoolable đúng một lần ở đây,
+        /// spawn/despawn về sau chỉ đọc lại mảng đã quét.
+        /// </summary>
+        private GameObject CreateClone(Transform parent)
         {
-            _poolablesByClone[clone] = clone.GetComponentsInChildren<IPoolable>(true);
-        }
+            var clone = parent == null
+                ? Object.Instantiate(_prefab)
+                : Object.Instantiate(_prefab, parent);
 
-        private IPoolable[] GetPoolables(GameObject clone)
-        {
-            if (!_poolablesByClone.TryGetValue(clone, out var poolables))
-            {
-                poolables = clone.GetComponentsInChildren<IPoolable>(true);
-                _poolablesByClone[clone] = poolables;
-            }
+            clone.name = _prefab.name;
 
-            return poolables;
-        }
+            var pooled = clone.AddComponent<PooledObject>();
+            pooled.Pool = this;
+            pooled.Poolables = clone.GetComponentsInChildren<IPoolable>(true);
 
-        private void PruneDeadPoolables()
-        {
-            if (_poolablesByClone.Count == 0)
-                return;
-
-            List<GameObject> dead = null;
-            foreach (var clone in _poolablesByClone.Keys)
-            {
-                if (clone == null)
-                    (dead ??= new List<GameObject>()).Add(clone);
-            }
-
-            if (dead == null)
-                return;
-
-            foreach (var clone in dead)
-                _poolablesByClone.Remove(clone);
-        }
-
-        private void InvokeOnSpawn(GameObject clone)
-        {
-            var poolables = GetPoolables(clone);
-            for (var i = 0; i < poolables.Length; i++)
-                poolables[i].OnSpawn();
-        }
-
-        private void InvokeOnDespawn(GameObject clone)
-        {
-            var poolables = GetPoolables(clone);
-            for (var i = 0; i < poolables.Length; i++)
-                poolables[i].OnDespawn();
+            return clone;
         }
     }
 }

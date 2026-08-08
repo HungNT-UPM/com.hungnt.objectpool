@@ -7,15 +7,14 @@ using VContainer.Unity;
 namespace HungNT.ObjectPool
 {
     /// <summary>
-    /// Service pool GameObject (đăng ký qua <c>builder.InstallObjectPool()</c>, nhận qua
-    /// constructor injection <c>IObjectPoolService</c>).
-    /// Một list <see cref="GameObjectPool"/> duy nhất: khai báo sẵn trong Inspector + pool tạo runtime tự thêm vào.
+    /// Service pool GameObject: dùng spawn/despawn tái sử dụng thay cho Instantiate/Destroy.
+    /// Pool được tạo lazy ở lần spawn đầu tiên, hoặc dựng sẵn hàng loạt bằng <c>Prewarm</c>.
     /// <para>Pool mặc định scene-scoped: container thuộc scene active lúc pool được tạo; scene đó unload →
     /// Unity destroy clone/container, service dọn tracking qua <c>sceneUnloaded</c> (không đụng scene còn sống
     /// trong additive workflow). Chuyển persistent (xuyên scene) lúc nào cũng được.</para>
     /// Đăng ký ở scope gốc để pool persistent sống xuyên scene.
     /// </summary>
-    public class ObjectPoolService : IObjectPoolService, ITickable, IDisposable
+    public class ObjectPoolService : IObjectPoolService, IInitializable, ITickable, IDisposable
     {
         private struct PendingDespawn
         {
@@ -23,54 +22,23 @@ namespace HungNT.ObjectPool
             public float Remaining;
         }
 
-        // Pool khai báo sẵn lúc khởi tạo + pool tạo runtime, gộp chung một list.
-        private readonly List<GameObjectPool> _pools = new List<GameObjectPool>();
+        // List tất cả các pools
+        private readonly List<ObjectPool> _pools = new();
 
-        private readonly Dictionary<GameObject, GameObjectPool> _poolByPrefab = new Dictionary<GameObject, GameObjectPool>();
+        // Pool tương ứng với Prefab
+        private readonly Dictionary<GameObject, ObjectPool> _poolByPrefab = new();
 
-        // Mapping clone → pool giữ trọn vòng đời clone (không xóa lúc despawn) —
-        // nhờ vậy double-despawn được pool tự guard thay vì rơi vào nhánh Destroy oan.
-        private readonly Dictionary<GameObject, GameObjectPool> _cloneToPool = new Dictionary<GameObject, GameObjectPool>();
+        // Clone chờ tới hạn despawn, xử lý trong Tick.
+        private readonly List<PendingDespawn> _pending = new();
 
-        private readonly List<PendingDespawn> _pending = new List<PendingDespawn>();
-        private readonly List<GameObject> _removeBuffer = new List<GameObject>();
-
+        // Cha của mọi container thuộc pool persistent, tạo ở lần đầu cần tới.
         private Transform _persistentRoot;
 
-        /// <param name="initialPools">
-        /// Pool khai báo sẵn (tuỳ chọn). Bỏ trống thì pool được tạo lazy ở lần <c>Spawn</c> đầu tiên.
-        /// Trước đây danh sách này là <c>[SerializeField]</c> trên component; giờ truyền qua installer.
-        /// </param>
-        public ObjectPoolService(IEnumerable<GameObjectPool> initialPools = null)
+        public ObjectPoolService()
         {
-            var root = new GameObject("[ObjectPool] Persistent");
-            if (Application.isPlaying)
-                UnityEngine.Object.DontDestroyOnLoad(root);
-            _persistentRoot = root.transform;
-
-            var activeScene = SceneManager.GetActiveScene();
-
-            if (initialPools != null)
-            {
-                foreach (var pool in initialPools)
-                {
-                    if (pool == null || pool.Prefab == null)
-                        continue;
-
-                    if (_poolByPrefab.ContainsKey(pool.Prefab))
-                    {
-                        this.LogWarning($"Trùng prefab {pool.Prefab.name.Color("red")} trong list — bỏ qua entry sau.");
-                        continue;
-                    }
-
-                    _pools.Add(pool);
-                    _poolByPrefab.Add(pool.Prefab, pool);
-                    pool.Init(_persistentRoot, activeScene);
-                }
-            }
-
+            this.Log("Creating...");
+            
             SceneManager.sceneUnloaded += OnSceneUnloaded;
-            this.Log($"Ready — {_poolByPrefab.Count.ToString().Color("cyan")} pool(s).");
         }
 
         public void Dispose()
@@ -81,7 +49,12 @@ namespace HungNT.ObjectPool
                 UnityEngine.Object.Destroy(_persistentRoot.gameObject);
         }
 
-        /// <summary>Container gọi mỗi frame (thay cho <c>Update</c>) — xử lý các despawn có delay.</summary>
+        public void Initialize()
+        {
+            this.Log("Initializing...");
+        }
+
+        /// <summary>Container gọi mỗi frame — xử lý các despawn có delay.</summary>
         public void Tick()
         {
             if (_pending.Count == 0)
@@ -110,38 +83,59 @@ namespace HungNT.ObjectPool
             }
         }
 
+        // ── Prewarm ──────────────────────────────────────────────────────────────
+
+        public void Prewarm(GameObject prefab, int count)
+        {
+            if (prefab == null)
+            {
+                this.LogError("Prewarm — prefab null.");
+                return;
+            }
+
+            if (count <= 0)
+                return;
+
+            GetOrCreatePool(prefab).Prewarm(count);
+        }
+
+        public void Prewarm(List<ObjectPool> pools)
+        {
+            if (pools == null)
+                return;
+
+            var activeScene = SceneManager.GetActiveScene();
+
+            foreach (var pool in pools)
+            {
+                if (pool == null || pool.Prefab == null)
+                    continue;
+
+                if (_poolByPrefab.ContainsKey(pool.Prefab))
+                {
+                    this.LogWarning($"Trùng prefab {pool.Prefab.name.Color("red")} trong list — bỏ qua entry sau.");
+                    continue;
+                }
+
+                _pools.Add(pool);
+                _poolByPrefab.Add(pool.Prefab, pool);
+                pool.Init(EnsurePersistentRoot(), activeScene);
+            }
+        }
+
         // ── Spawn ──────────────────────────────────────────────────────────────
 
-        public GameObject Spawn(GameObject prefab, Vector3 position, Quaternion rotation, Transform parent = null)
+        public GameObject Spawn(GameObject prefab)
         {
-            if (prefab == null)
-            {
-                this.LogError("Spawn — prefab null.");
-                return null;
-            }
-
-            var pool = GetOrCreatePool(prefab);
-            var clone = pool.Spawn(position, rotation, parent);
-
-            if (clone != null)
-                _cloneToPool[clone] = pool;
-
-            return clone;
+            return Spawn(prefab, null, false);
         }
 
-        public GameObject Spawn(GameObject prefab, Transform parent = null)
+        public GameObject Spawn(GameObject prefab, Transform parent)
         {
-            if (prefab == null)
-            {
-                this.LogError("Spawn — prefab null.");
-                return null;
-            }
-
-            var prefabTransform = prefab.transform;
-            return Spawn(prefab, prefabTransform.localPosition, prefabTransform.localRotation, parent);
+            return Spawn(prefab, parent, false);
         }
 
-        public T Spawn<T>(T prefab, Vector3 position, Quaternion rotation, Transform parent = null) where T : Component
+        public GameObject Spawn(GameObject prefab, Transform parent, bool worldPositionStays)
         {
             if (prefab == null)
             {
@@ -149,11 +143,16 @@ namespace HungNT.ObjectPool
                 return null;
             }
 
-            var clone = Spawn(prefab.gameObject, position, rotation, parent);
-            return clone != null ? clone.GetComponent<T>() : null;
+            // Chưa có pool cho prefab này thì tạo luôn — không cần khai báo trước.
+            return GetOrCreatePool(prefab).Spawn(parent, worldPositionStays);
         }
 
-        public T Spawn<T>(T prefab, Transform parent = null) where T : Component
+        public GameObject Spawn(GameObject prefab, Vector3 position, Quaternion rotation)
+        {
+            return Spawn(prefab, position, rotation, null);
+        }
+
+        public GameObject Spawn(GameObject prefab, Vector3 position, Quaternion rotation, Transform parent)
         {
             if (prefab == null)
             {
@@ -161,8 +160,7 @@ namespace HungNT.ObjectPool
                 return null;
             }
 
-            var clone = Spawn(prefab.gameObject, parent);
-            return clone != null ? clone.GetComponent<T>() : null;
+            return GetOrCreatePool(prefab).Spawn(position, rotation, parent);
         }
 
         // ── Despawn ────────────────────────────────────────────────────────────
@@ -195,40 +193,20 @@ namespace HungNT.ObjectPool
             DespawnNow(clone);
         }
 
-        public void Despawn(Component clone, float delay = 0f)
-        {
-            if (clone != null)
-                Despawn(clone.gameObject, delay);
-        }
-
         private void DespawnNow(GameObject clone)
         {
-            if (_cloneToPool.TryGetValue(clone, out var pool))
+            // Pool sở hữu clone được ghi ngay trên clone lúc Instantiate.
+            if (clone.TryGetComponent<PooledObject>(out var pooled) && pooled.Pool != null)
             {
-                pool.Despawn(clone); // pool tự guard double-despawn
+                pooled.Pool.Despawn(clone);
+                return;
             }
-            else
-            {
-                this.LogWarning($"Despawn — {clone.name.Color("red")} không thuộc pool nào, fallback Destroy.");
-                UnityEngine.Object.Destroy(clone);
-            }
+
+            this.LogWarning($"Despawn — {clone.name.Color("red")} không thuộc pool nào, fallback Destroy.");
+            UnityEngine.Object.Destroy(clone);
         }
 
         // ── Pool management ──────────────────────────────────────────────────────
-
-        public void Prewarm(GameObject prefab, int count)
-        {
-            if (prefab == null)
-            {
-                this.LogError("Prewarm — prefab null.");
-                return;
-            }
-
-            if (count <= 0)
-                return;
-
-            GetOrCreatePool(prefab).Prewarm(count);
-        }
 
         public void SetPersistent(GameObject prefab, bool persistent)
         {
@@ -238,7 +216,7 @@ namespace HungNT.ObjectPool
                 return;
             }
 
-            GetOrCreatePool(prefab).SetPersistent(persistent, _persistentRoot, SceneManager.GetActiveScene());
+            GetOrCreatePool(prefab).SetPersistent(persistent, EnsurePersistentRoot(), SceneManager.GetActiveScene());
         }
 
         public bool IsPersistent(GameObject prefab)
@@ -251,7 +229,6 @@ namespace HungNT.ObjectPool
             if (prefab == null || !_poolByPrefab.TryGetValue(prefab, out var pool))
                 return;
 
-            RemoveCloneLinks(pool);
             pool.Dispose();
             _poolByPrefab.Remove(prefab);
             _pools.Remove(pool);
@@ -264,61 +241,36 @@ namespace HungNT.ObjectPool
 
             _pools.Clear();
             _poolByPrefab.Clear();
-            _cloneToPool.Clear();
             _pending.Clear();
-        }
-
-        public int CountInactive(GameObject prefab)
-        {
-            return prefab != null && _poolByPrefab.TryGetValue(prefab, out var pool) ? pool.InactiveCount : 0;
-        }
-
-        public int CountActive(GameObject prefab)
-        {
-            return prefab != null && _poolByPrefab.TryGetValue(prefab, out var pool) ? pool.ActiveCount : 0;
         }
 
         // ── Private ──────────────────────────────────────────────────────────────
 
-        private GameObjectPool GetOrCreatePool(GameObject prefab)
+        /// <summary>Root chứa container của các pool persistent. Tạo ở lần đầu cần tới.</summary>
+        private Transform EnsurePersistentRoot()
+        {
+            if (_persistentRoot != null)
+                return _persistentRoot;
+
+            var root = new GameObject("[ObjectPool] Persistent");
+            if (Application.isPlaying)
+                UnityEngine.Object.DontDestroyOnLoad(root);
+
+            _persistentRoot = root.transform;
+            return _persistentRoot;
+        }
+
+        private ObjectPool GetOrCreatePool(GameObject prefab)
         {
             if (!_poolByPrefab.TryGetValue(prefab, out var pool))
             {
-                pool = new GameObjectPool(prefab);
-                pool.Init(_persistentRoot, SceneManager.GetActiveScene());
+                pool = new ObjectPool(prefab);
+                pool.Init(EnsurePersistentRoot(), SceneManager.GetActiveScene());
                 _pools.Add(pool);
                 _poolByPrefab.Add(prefab, pool);
             }
 
             return pool;
-        }
-
-        private void RemoveCloneLinks(GameObjectPool pool)
-        {
-            _removeBuffer.Clear();
-
-            foreach (var pair in _cloneToPool)
-            {
-                if (pair.Value == pool)
-                    _removeBuffer.Add(pair.Key);
-            }
-
-            for (var i = 0; i < _removeBuffer.Count; i++)
-                _cloneToPool.Remove(_removeBuffer[i]);
-        }
-
-        private void PruneDeadCloneLinks()
-        {
-            _removeBuffer.Clear();
-
-            foreach (var pair in _cloneToPool)
-            {
-                if (pair.Key == null)
-                    _removeBuffer.Add(pair.Key);
-            }
-
-            for (var i = 0; i < _removeBuffer.Count; i++)
-                _cloneToPool.Remove(_removeBuffer[i]);
         }
 
         /// <summary>
@@ -339,8 +291,6 @@ namespace HungNT.ObjectPool
 
                 pool.PruneDestroyed();
             }
-
-            PruneDeadCloneLinks();
 
             for (var i = _pending.Count - 1; i >= 0; i--)
             {
