@@ -15,14 +15,9 @@ namespace HungNT.ObjectPool.Demo
         [SerializeField] private float _despawnDelay = 2f;
         [SerializeField] private float _spawnRadius = 3f;
 
-        private IObjectPoolService _objectPool;
+        [Inject] private IObjectPoolService _objectPool;
+        
         private float _timer;
-
-        [Inject]
-        public void Construct(IObjectPoolService objectPool)
-        {
-            _objectPool = objectPool;
-        }
 
         private void Start()
         {

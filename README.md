@@ -1,81 +1,83 @@
 # com.hungnt.objectpool
 
-Lightweight **GameObject pooling** cho Unity. Thay `Instantiate`/`Destroy` bằng spawn/despawn tái sử dụng — giảm GC, giảm hitch khi bắn đạn, sinh VFX, spawn enemy.
+Pool GameObject: dùng spawn/despawn tái sử dụng thay cho Instantiate/Destroy.
 
-- **Namespace:** `HungNT.ObjectPool`
-- **Dependency:** `com.hungnt.core` (IService, ServiceLocator, DebugEx)
-- **Odin:** không bắt buộc — live-view runtime trong Inspector bật khi có Odin (`#if ODIN_INSPECTOR`).
-- **License:** MIT
+## Yêu cầu
 
-> Implementation **clean-room** (tự viết), không phụ thuộc asset bên thứ ba nào.
+`com.hungnt.core` 2.0.0 và **VContainer** (cài thủ công qua Git URL — xem README của core).
 
-## Tính năng
-
-- Spawn/Despawn theo `GameObject` và generic `Component`.
-- Despawn có **delay** (tự trả về pool sau `t` giây).
-- **Prewarm** — tạo sẵn clone lúc loading.
-- Callback `IPoolable` (`OnSpawn`/`OnDespawn`) cho root + children.
-- **Một list pool duy nhất** trên `ObjectPoolService`: khai báo sẵn trong Inspector + pool tạo runtime tự thêm vào cùng list.
-- Mỗi pool xem được: **prefab / prewarm / persistent / capacity** (config) và **container + active/inactive instances** (runtime, hiện khi play với Odin).
-- **Persistent vs scene-scoped**: pool mặc định tự clear khi đổi scene; chuyển persistent (xuyên scene) bất cứ lúc nào — kể cả lazy-instance, không cần prewarm trước.
-
-## Cài đặt
-
-1. Gắn `ObjectPoolService` lên GameObject nằm dưới `ServiceRegister`. Service nên ở **bootstrap scene tồn tại xuyên scene** (như mọi cross-scene service). Khi `Initialize`, service tạo root `[ObjectPool] Persistent` (DontDestroyOnLoad) để neo các pool persistent.
-2. Resolve ở runtime:
+## Cài đặt vào container
 
 ```csharp
-var pool = ServiceLocator.Instance.Get<IObjectPoolService>();
+builder.InstallObjectPool();
 ```
 
-## Khai báo pool trong Inspector
-
-Field **Pools** (`List<GameObjectPool>`) trên `ObjectPoolService` — mỗi phần tử khai báo `Prefab` / `Prewarm` / `Persistent` / `Capacity`. Service tạo + cấu hình + prewarm lúc `Initialize`. Prefab chưa khai báo vẫn auto-create (scene-scoped) khi `Spawn` và được **thêm vào cùng list** đó. Khi play (có Odin), mỗi pool hiện thêm container + danh sách active/inactive để theo dõi.
+Service đăng ký dạng entry point nên container tự chạy vòng xử lý despawn có delay và tự `Dispose` khi scope kết thúc.
 
 ## Sử dụng
 
-```csharp
-// Spawn
-var bullet = pool.Spawn(bulletPrefab, muzzle.position, muzzle.rotation);
-
-// Spawn rồi tự despawn sau 2 giây
-pool.Despawn(bullet, 2f);
-
-// Spawn theo Component, lấy luôn script trên root
-var enemy = pool.Spawn(enemyPrefab, spawnPoint);   // enemyPrefab : EnemyController
-
-// Prewarm lúc loading
-pool.Prewarm(bulletPrefab, 30);
-```
-
-### Persistent (pooling xuyên scene)
+Bộ overload của `Spawn` khớp với `Object.Instantiate` để dùng quen tay:
 
 ```csharp
-// Đánh dấu persistent trước, spawn lazy về sau — không cần prewarm toàn bộ lúc vào game.
-pool.SetPersistent(coinPrefab, true);
-
-// ... sau này, ở bất kỳ scene nào ...
-var coin = pool.Spawn(coinPrefab, pos, Quaternion.identity); // sống xuyên scene khi parent = null
-
-pool.Despawn(coin);  // về lại pool persistent, dùng tiếp ở scene khác
-```
-
-- **Persistent pool**: container DontDestroyOnLoad → clone despawned sống xuyên scene; clone active spawn với `parent = null` cũng được `DontDestroyOnLoad`. Spawn với `parent` cụ thể thì theo scene của parent.
-- **Scene-scoped pool** (mặc định): khi đổi scene, clone bị clear và container tạo lại cho scene mới; entry config trong list được giữ nguyên.
-
-### Nhận callback pool
-
-```csharp
-public class Projectile : MonoBehaviour, IPoolable
+public class Turret : MonoBehaviour
 {
-    public void OnSpawn()   { /* reset state, bật trail... */ }
-    public void OnDespawn() { /* tắt particle, clear target... */ }
+    [SerializeField] private GameObject _bulletPrefab;
+
+    [Inject] private IObjectPoolService _objectPool;
+
+    private void Fire()
+    {
+        var bullet = _objectPool.Spawn(_bulletPrefab, transform.position, transform.rotation);
+        _objectPool.Despawn(bullet, delay: 3f);
+    }
 }
 ```
 
+Pool tự tạo ở lần spawn đầu tiên nên không bắt buộc khai báo trước.
+
+## Dựng sẵn pool
+
+Prewarm từng prefab:
+
+```csharp
+_objectPool.Prewarm(_bulletPrefab, 20);
+```
+
+Hoặc cả danh sách cấu hình sẵn — nguồn tuỳ ý, có thể là list trên LifetimeScope, một ScriptableObject, hay dữ liệu vừa tải về:
+
+```csharp
+_objectPool.Prewarm(_prewarmPools);
+```
+
+Mỗi `ObjectPool` khai prefab, số lượng prewarm, capacity, và có sống xuyên scene hay không.
+
+## Vòng đời
+
+Pool mặc định thuộc scene: container của nó nằm trong scene active lúc pool được tạo, scene đó unload thì clone và container chết theo, service tự dọn tracking.
+
+Chuyển sang xuyên scene lúc nào cũng được:
+
+```csharp
+_objectPool.SetPersistent(_bulletPrefab, true);
+```
+
+Nên pool prefab ở nơi việc **tái sử dụng** diễn ra, không phải nơi spawn lần đầu. Prefab chỉ dùng trong một màn thì để pool theo scene; prefab dùng lại qua nhiều màn (đạn, damage number, VFX chung) thì đặt persistent, nếu không sẽ prewarm lại mỗi lần load scene.
+
+## Callback
+
+Component trên clone implement `IPoolable` sẽ nhận `OnSpawn` / `OnDespawn` để reset trạng thái giữa các lần tái sử dụng:
+
+```csharp
+public class Bullet : MonoBehaviour, IPoolable
+{
+    public void OnSpawn() { }
+
+    public void OnDespawn() { }
+}
+```
+
+Danh sách `IPoolable` của mỗi clone được cache lúc tạo, nên spawn/despawn không phải duyệt lại hierarchy.
+
 ## Lưu ý
 
-- `Despawn` một GameObject không sinh ra từ pool → log warning và fallback `Destroy`.
-- `Capacity` > 0: khi pool đầy và không còn clone chờ, `Spawn` trả `null` — nhớ null-check nếu dùng capacity.
-- `ClearAll()` là teardown toàn bộ (xoá cả entry trong list runtime; cấu hình serialize quay lại ở lần play sau).
-- Demo: xem `Demo/ObjectPoolDemo.cs` + `Demo/PoolableLogger.cs`.
+Despawn hai lần cùng một clone sẽ bị bỏ qua kèm cảnh báo, không làm hỏng pool. Despawn một object không thuộc pool nào sẽ fallback sang `Destroy`.
